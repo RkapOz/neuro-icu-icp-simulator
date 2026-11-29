@@ -1,0 +1,163 @@
+import json
+import os
+from typing import Dict, List, Optional
+from google import genai
+from google.genai import types
+from pydantic import BaseModel, Field
+
+
+class NeuroICUConsultReport(BaseModel):
+    triage_acuity_status: str = Field(
+        description="Status kegawatan neurokritis (mis. Krisis Hipertensi Intrakranial, Komplians Terbatas, atau Stabil Terkendali)."
+    )
+    physiological_interpretation: str = Field(
+        description="Analisis hubungan ICP, MAP, CPP, dan cadangan komplians Monro-Kellie (PVI) pasien."
+    )
+    osmotic_agent_selection: str = Field(
+        description="Perbandingan rasional klinis antara Manitol 20% dan NaCl 3% khusus untuk profil hemodinamik & ginjal pasien ini."
+    )
+    tier_protocol_steps: List[str] = Field(
+        description="Langkah tata laksana bertahap Tier-1 hingga Tier-3 sesuai Brain Trauma Foundation / AHA ICH Guidelines."
+    )
+    neurosurgical_escalation_criteria: List[str] = Field(
+        description="Kriteria konkret kapan pasien harus segera dibawa ke kamar operasi (EVD, evakuasi hematom, atau kraniektomi dekompresif)."
+    )
+    human_in_the_loop_notice: str
+
+
+SYSTEM_PROMPT_NEURO_ICU = """
+Anda adalah konsultan Neurocritical Care & Bedah Saraf pada unit Neuro-ICU rumah sakit rujukan nasional.
+Tugas Anda menyusun sintesis keputusan klinis berbasis data simulasi kurva Monro-Kellie (ICP, MAP, CPP, PVI)
+dan hasil audit guardrail pasien.
+
+ATURAN KETAT:
+1. Gunakan HANYA angka simulasi dan temuan guardrail yang diberikan. Dilarang mengarang angka.
+2. Jelaskan mengapa Manitol atau NaCl 3% lebih unggul pada kasus ini berdasarkan hemodinamik (MAP/CPP), fungsi ginjal (eGFR), dan status natrium/osmolalitas.
+3. Tegaskan batas keputusan pembedahan (EVD untuk hidrosefalus/IVH, evakuasi hematom pada ICH lobaris/serebelar, atau kraniektomi dekompresif pada hipertensi intrakranial refrakter).
+4. Gunakan bahasa Indonesia medis yang ringkas, sistematis, dan siap dibacakan saat ronde Neuro-ICU.
+"""
+
+
+class NeuroICUConsultantAgent:
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        model_name: str = "gemini-3.8-flash",
+    ):
+        self.api_key = api_key or os.getenv("GEMINI_API_KEY", "")
+        self.model_name = model_name
+        self.client = genai.Client(api_key=self.api_key) if self.api_key else None
+
+    def _discover_active_models(self) -> List[str]:
+        if not self.client:
+            return []
+        found = []
+        skip = ("embedding", "imagen", "veo", "tts", "audio", "robotics", "gemma")
+        try:
+            for m in self.client.models.list():
+                name = (getattr(m, "name", "") or "").replace("models/", "")
+                if "gemini" in name.lower() and not any(k in name.lower() for k in skip):
+                    found.append(name)
+        except Exception:
+            pass
+        return found
+
+    def generate_consult(self, context_payload: Dict) -> NeuroICUConsultReport:
+        if not self.client:
+            return self._offline_consult(context_payload)
+
+        prompt = (
+            "Susun catatan konsultasi Neuro-ICU berdasarkan parameter fisiologis, "
+            "komparasi PK-PD terapi osmotik, dan audit guardrail berikut:\n\n"
+            f"{json.dumps(context_payload, indent=2)}"
+        )
+
+        candidates = list(
+            dict.fromkeys([self.model_name, "gemini-3.8-flash", "gemini-3.1-pro-preview"])
+        )
+        tried = set()
+        errors = []
+        idx = 0
+
+        while idx < len(candidates):
+            model_id = candidates[idx]
+            idx += 1
+            if model_id in tried:
+                continue
+            tried.add(model_id)
+
+            try:
+                resp = self.client.models.generate_content(
+                    model=model_id,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        system_instruction=SYSTEM_PROMPT_NEURO_ICU,
+                        temperature=0.2,
+                        response_mime_type="application/json",
+                        response_schema=NeuroICUConsultReport,
+                    ),
+                )
+                return NeuroICUConsultReport.model_validate_json(resp.text)
+            except Exception as exc:
+                err_msg = str(exc)
+                errors.append(f"{model_id}: {err_msg}")
+                if "404" in err_msg or "NOT_FOUND" in err_msg:
+                    if idx >= len(candidates):
+                        for active_m in self._discover_active_models():
+                            if active_m not in tried:
+                                candidates.append(active_m)
+                                break
+                    continue
+                break
+
+        fallback = self._offline_consult(context_payload)
+        fallback.physiological_interpretation += (
+            f" [Mode fallback deterministik aktif: {' | '.join(errors)}]"
+        )
+        return fallback
+
+    def _offline_consult(self, ctx: Dict) -> NeuroICUConsultReport:
+        p = ctx["patient"]
+        meta = ctx["meta"]
+        vetoes = ctx["guardrail"]["vetoes"]
+
+        has_mannitol_veto = any("VETO MANITOL" in v for v in vetoes)
+        has_surgical_trigger = any("ESKALASI BEDAH SARAF" in v for v in vetoes)
+
+        status = (
+            "Krisis Hipertensi Intrakranial — Evaluasi Dekompresi Bedah"
+            if has_surgical_trigger
+            else "Hipertensi Intrakranial Akut — Memerlukan Terapi Hiperosmolar Terarah"
+        )
+
+        osm_choice = (
+            "NaCl 3% (Salin Hipertonik) lebih direkomendasikan karena menopang MAP dan CPP "
+            "tanpa memicu diuresis osmotik atau hipotensi sekunder seperti Manitol."
+            if has_mannitol_veto or p["map_initial_mmhg"] < 80
+            else "Baik NaCl 3% maupun Manitol 20% dapat menurunkan ICP; NaCl 3% memberikan durasi "
+            "penurunan ICP lebih stabil dan mempertahankan CPP lebih tinggi selama 6 jam."
+        )
+
+        return NeuroICUConsultReport(
+            triage_acuity_status=status,
+            physiological_interpretation=(
+                f"Pasien dengan {p['etiology']} menunjukkan ICP awal {p['icp_initial_mmhg']} mmHg, "
+                f"MAP {p['map_initial_mmhg']} mmHg, dan CPP awal {meta['baseline_cpp']} mmHg. "
+                f"Dengan volume lesi {p['lesion_volume_cc']} cm3 dan midline shift {p['midline_shift_mm']} mm, "
+                f"cadangan komplians (PVI) turun menjadi {meta['pvi_ml']} mL (normal ~25 mL)."
+            ),
+            osmotic_agent_selection=osm_choice,
+            tier_protocol_steps=[
+                "Tier-0/1: Elevasi kepala 30 derajat garis tengah, sedasi-analgesia adekuat, normotermia (<37.5 C), dan target CPP 60-70 mmHg.",
+                "Tier-1 Osmotik: Bolus NaCl 3% 250 mL IV atau Manitol 20% 0.5 g/kg IV (sesuai kelayakan guardrail), pantau Na+ dan osmolalitas tiap 4-6 jam.",
+                "Tier-2: Hiperventilasi ringan sementara (PaCO2 32-35 mmHg) hanya sebagai jembatan menuju intervensi definitif.",
+            ],
+            neurosurgical_escalation_criteria=[
+                "Pemasangan External Ventricular Drain (EVD) segera bila terdapat hidrosefalus obstruktif atau perdarahan intraventrikel.",
+                "Evakuasi hematom / kraniektomi dekompresif bila ICP menetap >22 mmHg meski terapi medikamentosa maksimal atau midline shift >=5 mm.",
+            ],
+            human_in_the_loop_notice=(
+                "SIMULASI PENDUKUNG KEPUTUSAN KLINIS: Kalkulasi biofisika dan narasi ini bersifat "
+                "edukatif dan wajib diverifikasi oleh DPJP Bedah Saraf & Intensivis Neuro-ICU."
+            ),
+        )
