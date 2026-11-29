@@ -58,9 +58,16 @@ with st.sidebar:
     gemini_key = st.text_input("Google Gemini API Key", type="password")
     gemini_model = st.selectbox(
         "Model Gemini",
-        ["gemini-3.8-flash", "gemini-3.1-pro-preview"],
+        ["gemini-3.8-flash", "gemini-3.8-flash-lite", "gemini-3.1-pro-preview"],
         index=0,
     )
+    if gemini_key and st.button("Cek Daftar Model Aktif API Key"):
+        probe_agent = NeuroICUConsultantAgent(api_key=gemini_key.strip())
+        active_list = probe_agent.discover_active_models()
+        if active_list:
+            st.success("Model aktif: " + ", ".join(active_list))
+        else:
+            st.warning("Tidak dapat mengambil daftar model (periksa API key).")
 
 patient = PatientNeuroState(
     etiology=etiology,
