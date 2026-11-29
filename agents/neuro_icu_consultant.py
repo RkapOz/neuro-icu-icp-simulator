@@ -1,5 +1,6 @@
 import json
 import os
+import time
 from typing import Dict, List, Optional
 from google import genai
 from google.genai import types
@@ -46,46 +47,45 @@ class NeuroICUConsultantAgent:
     ):
         self.api_key = api_key or os.getenv("GEMINI_API_KEY", "")
         self.model_name = model_name
-        self.client = genai.Client(api_key=self.api_key) if self.api_key else None
+        # Gunakan v1beta agar model terbaru maupun preview dikenali oleh SDK
+        self.client = (
+            genai.Client(
+                api_key=self.api_key,
+                http_options=types.HttpOptions(api_version="v1beta"),
+            )
+            if self.api_key
+            else None
+        )
 
-    def _discover_active_models(self) -> List[str]:
+    def discover_active_models(self) -> List[str]:
+        """Mengambil daftar model Gemini aktif pada API key yang mendukung generateContent."""
         if not self.client:
             return []
-        found = []
-        skip = ("embedding", "imagen", "veo", "tts", "audio", "robotics", "gemma")
+        found: List[str] = []
+        skip = ("embedding", "imagen", "veo", "tts", "audio", "robotics", "gemma", "deep-research")
         try:
             for m in self.client.models.list():
                 name = (getattr(m, "name", "") or "").replace("models/", "")
-                if "gemini" in name.lower() and not any(k in name.lower() for k in skip):
+                actions = (
+                    getattr(m, "supported_actions", None)
+                    or getattr(m, "supported_generation_methods", None)
+                    or []
+                )
+                supports_gen = (not actions) or ("generateContent" in actions)
+                if (
+                    "gemini" in name.lower()
+                    and supports_gen
+                    and not any(k in name.lower() for k in skip)
+                ):
                     found.append(name)
         except Exception:
             pass
         return found
 
-    def generate_consult(self, context_payload: Dict) -> NeuroICUConsultReport:
-        if not self.client:
-            return self._offline_consult(context_payload)
-
-        prompt = (
-            "Susun catatan konsultasi Neuro-ICU berdasarkan parameter fisiologis, "
-            "komparasi PK-PD terapi osmotik, dan audit guardrail berikut:\n\n"
-            f"{json.dumps(context_payload, indent=2)}"
-        )
-
-        candidates = list(
-            dict.fromkeys([self.model_name, "gemini-3.8-flash", "gemini-3.1-pro-preview"])
-        )
-        tried = set()
-        errors = []
-        idx = 0
-
-        while idx < len(candidates):
-            model_id = candidates[idx]
-            idx += 1
-            if model_id in tried:
-                continue
-            tried.add(model_id)
-
+    def _call_with_retry(self, model_id: str, prompt: str, max_retries: int = 2) -> str:
+        """Memanggil generate_content dengan exponential backoff untuk eror sementara (503/429)."""
+        delay = 1.5
+        for attempt in range(max_retries + 1):
             try:
                 resp = self.client.models.generate_content(
                     model=model_id,
@@ -97,22 +97,60 @@ class NeuroICUConsultantAgent:
                         response_schema=NeuroICUConsultReport,
                     ),
                 )
-                return NeuroICUConsultReport.model_validate_json(resp.text)
+                return resp.text
+            except Exception as exc:
+                err_upper = str(exc).upper()
+                is_transient = any(
+                    code in err_upper for code in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED")
+                )
+                if is_transient and attempt < max_retries:
+                    time.sleep(delay)
+                    delay *= 2.0
+                    continue
+                raise
+
+    def generate_consult(self, context_payload: Dict) -> NeuroICUConsultReport:
+        if not self.client:
+            return self._offline_consult(context_payload)
+
+        prompt = (
+            "Susun catatan konsultasi Neuro-ICU berdasarkan parameter fisiologis, "
+            "komparasi PK-PD terapi osmotik, dan audit guardrail berikut:\n\n"
+            f"{json.dumps(context_payload, indent=2)}"
+        )
+
+        # Prioritaskan model pilihan user, lalu model stabil, diikuti model hasil discovery API key
+        discovered = self.discover_active_models()
+        candidates = list(
+            dict.fromkeys(
+                [
+                    self.model_name,
+                    "gemini-3.8-flash",
+                    "gemini-3.8-flash-lite",
+                    "gemini-3.1-pro-preview",
+                    *discovered,
+                ]
+            )
+        )
+
+        errors: List[str] = []
+        for model_id in candidates:
+            try:
+                raw_json = self._call_with_retry(model_id, prompt, max_retries=2)
+                return NeuroICUConsultReport.model_validate_json(raw_json)
             except Exception as exc:
                 err_msg = str(exc)
                 errors.append(f"{model_id}: {err_msg}")
-                if "404" in err_msg or "NOT_FOUND" in err_msg:
-                    if idx >= len(candidates):
-                        for active_m in self._discover_active_models():
-                            if active_m not in tried:
-                                candidates.append(active_m)
-                                break
-                    continue
-                break
+                err_upper = err_msg.upper()
+                # Jika API key tidak valid (400/401/403), hentikan loop segera
+                if any(auth_err in err_upper for auth_err in ("API_KEY_INVALID", "PERMISSION_DENIED", "401", "403")):
+                    break
+                # Untuk 404 (tidak ditemukan) atau 503/429 (tetap sibuk setelah retry), lanjut model berikutnya
+                continue
 
         fallback = self._offline_consult(context_payload)
         fallback.physiological_interpretation += (
-            f" [Mode fallback deterministik aktif: {' | '.join(errors)}]"
+            f" [Mode fallback deterministik aktif: {' | '.join(errors[:2])}]"
         )
         return fallback
 
